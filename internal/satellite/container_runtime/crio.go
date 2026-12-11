@@ -18,26 +18,32 @@ const (
 )
 
 func setCrioConfig(upstreamRegistries []string, proxyEndpoint string) (string, error) {
-	if _, err := os.Stat(registriesConfigPath); os.IsNotExist(err) {
-		f, err := os.Create(registriesConfigPath)
+	return setCrioConfigAt(registriesConfigPath, tempRegistriesConfigPath, upstreamRegistries, proxyEndpoint)
+}
+
+// setCrioConfigAt adds the proxy endpoint as a mirror of the upstream registries
+// in the registries.conf at confPath. tempPath is a scratch .toml copy of it.
+func setCrioConfigAt(confPath, tempPath string, upstreamRegistries []string, proxyEndpoint string) (string, error) {
+	if _, err := os.Stat(confPath); os.IsNotExist(err) {
+		f, err := os.Create(filepath.Clean(confPath))
 		if err != nil {
 			return "", fmt.Errorf("error creating registries.conf: %w", err)
 		}
 		_ = f.Close()
 	}
 
-	bkPath, err := backupFile(registriesConfigPath)
+	bkPath, err := backupFile(confPath)
 	if err != nil {
 		return "", fmt.Errorf("failed to backup registries.conf: %w", err)
 	}
 
 	// viper fails to recognise .conf file extension, so copy into a temporary .toml file
-	if err := copyFile(registriesConfigPath, tempRegistriesConfigPath); err != nil {
+	if err := copyFile(confPath, tempPath); err != nil {
 		return bkPath, fmt.Errorf("failed to copy registries.conf file to temporary .toml file: %w", err)
 	}
 
 	v := viper.New()
-	v.SetConfigFile(tempRegistriesConfigPath)
+	v.SetConfigFile(tempPath)
 	v.SetConfigType("toml")
 
 	if err := v.ReadInConfig(); err != nil {
@@ -47,48 +53,32 @@ func setCrioConfig(upstreamRegistries []string, proxyEndpoint string) (string, e
 		}
 	}
 
-	var cfg RegistriesConf
-	if err := v.Unmarshal(&cfg); err != nil {
-		return bkPath, fmt.Errorf("failed to unmarshal registries.conf: %w", err)
+	registries, err := tomlTables(v.Get("registry"))
+	if err != nil {
+		return bkPath, fmt.Errorf("failed to read registries.conf: registry: %w", err)
 	}
 
 	insecure := !strings.HasPrefix(proxyEndpoint, "https://")
 
-	for _, upstream := range upstreamRegistries {
-		idx := slices.IndexFunc(cfg.Registries, func(r Registry) bool {
-			return r.Location == upstream
-		})
-
-		if idx >= 0 {
-			r := &cfg.Registries[idx]
-			hasMirror := slices.ContainsFunc(r.Mirrors, func(m Mirror) bool {
-				return m.Location == proxyEndpoint
-			})
-			if !hasMirror {
-				r.Mirrors = append(r.Mirrors, Mirror{Location: proxyEndpoint, Insecure: insecure})
-			}
-		} else {
-			cfg.Registries = append(cfg.Registries, Registry{
-				Location: upstream,
-				Mirrors:  []Mirror{{Location: proxyEndpoint, Insecure: insecure}},
-			})
-		}
+	registries, err = addCrioMirror(registries, upstreamRegistries, proxyEndpoint, insecure)
+	if err != nil {
+		return bkPath, fmt.Errorf("failed to read registries.conf: %w", err)
 	}
 
-	v.Set("registry", cfg.Registries)
+	v.Set("registry", registries)
 
-	if err := v.WriteConfigAs(tempRegistriesConfigPath); err != nil {
+	if err := v.WriteConfigAs(tempPath); err != nil {
 		return bkPath, fmt.Errorf("failed to write registries.conf: %w", err)
 	}
 
 	// validate TOML before committing
-	data, err := os.ReadFile(tempRegistriesConfigPath)
+	data, err := os.ReadFile(filepath.Clean(tempPath))
 	if err != nil {
 		return bkPath, fmt.Errorf("failed to read temp registries file: %w", err)
 	}
 	if err := validateTOML(data); err != nil {
 		if bkPath != "" {
-			if restoreErr := restoreBackup(bkPath, registriesConfigPath); restoreErr != nil {
+			if restoreErr := restoreBackup(bkPath, confPath); restoreErr != nil {
 				return bkPath, fmt.Errorf("registries.conf validation failed and rollback failed: %w", restoreErr)
 			}
 		}
@@ -96,14 +86,70 @@ func setCrioConfig(upstreamRegistries []string, proxyEndpoint string) (string, e
 	}
 
 	// copy contents of temp file back into actual path
-	if err := copyFile(tempRegistriesConfigPath, registriesConfigPath); err != nil {
+	if err := copyFile(tempPath, confPath); err != nil {
 		return bkPath, fmt.Errorf("failed to copy temporary .toml file to registries.conf: %w", err)
 	}
 
 	// cleanup: delete temporary file (non-fatal)
-	_ = os.Remove(tempRegistriesConfigPath)
+	_ = os.Remove(tempPath)
 
 	return bkPath, nil
+}
+
+// addCrioMirror adds the proxy endpoint as a mirror of every upstream registry.
+// The [[registry]] tables are edited as plain maps, so settings this code does
+// not know about (prefix, blocked, insecure, pull-from-mirror, ...) are kept.
+func addCrioMirror(registries []map[string]any, upstreamRegistries []string, proxyEndpoint string, insecure bool) ([]map[string]any, error) {
+	for _, upstream := range upstreamRegistries {
+		mirror := map[string]any{"location": proxyEndpoint, "insecure": insecure}
+
+		idx := slices.IndexFunc(registries, func(r map[string]any) bool {
+			return r["location"] == upstream
+		})
+		if idx < 0 {
+			registries = append(registries, map[string]any{
+				"location": upstream,
+				"mirror":   []map[string]any{mirror},
+			})
+			continue
+		}
+
+		mirrors, err := tomlTables(registries[idx]["mirror"])
+		if err != nil {
+			return nil, fmt.Errorf("registry %q: mirror: %w", upstream, err)
+		}
+		hasMirror := slices.ContainsFunc(mirrors, func(m map[string]any) bool {
+			return m["location"] == proxyEndpoint
+		})
+		if !hasMirror {
+			mirrors = append(mirrors, mirror)
+		}
+		registries[idx]["mirror"] = mirrors
+	}
+	return registries, nil
+}
+
+// tomlTables returns a decoded TOML array of tables as a slice of maps.
+// A missing value is an empty slice.
+func tomlTables(value any) ([]map[string]any, error) {
+	switch tables := value.(type) {
+	case nil:
+		return nil, nil
+	case []map[string]any:
+		return tables, nil
+	case []any:
+		result := make([]map[string]any, 0, len(tables))
+		for _, table := range tables {
+			m, ok := table.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("expected a table, got %T", table)
+			}
+			result = append(result, m)
+		}
+		return result, nil
+	default:
+		return nil, fmt.Errorf("expected an array of tables, got %T", value)
+	}
 }
 
 // copyFile copies a file from src to dst, replacing dst if it exists.
